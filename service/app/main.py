@@ -20,7 +20,7 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
-from . import packager
+from . import packager, verify
 from .errors import PackagingError
 
 
@@ -62,6 +62,33 @@ class PackageRequest(BaseModel):
     )
 
 
+class VerifySymbolRequest(BaseModel):
+    archive: str = Field(
+        ...,
+        min_length=1,
+        max_length=4096,
+        description="Normal (fat) GNU .a path, relative to BUILD_ROOT or absolute inside it.",
+        examples=["verify_demo/bigdebug.a"],
+    )
+    symbol: str = Field(
+        ...,
+        min_length=1,
+        max_length=256,
+        description="Exact symbol name to verify (e.g. a C function name, no mangling).",
+        examples=["vd_big_symbol"],
+    )
+    max_bytes: int = Field(
+        ...,
+        ge=1,
+        le=10**12,
+        description=(
+            "Maximum number of archive bytes the verifier may read in total "
+            "(repeated reads count too). Seek-skipped debug sections are not read."
+        ),
+        examples=[131072],
+    )
+
+
 def _toolchain_info() -> dict[str, Any]:
     info: dict[str, Any] = {"ar": shutil.which("ar"), "gcc": shutil.which("gcc"),
                             "nm": shutil.which("nm"), "readelf": shutil.which("readelf")}
@@ -99,6 +126,10 @@ def root() -> dict[str, Any]:
             "health": "GET /healthz",
             "package": "POST /api/v1/package -> application/x-gnu-ar (normal .a)",
             "analyze": "POST /api/v1/analyze -> selection manifest JSON",
+            "verify_symbol": (
+                "POST/GET /api/v1/verify-symbol -> index-vs-ELF symbol verification "
+                "with byte budget and error offsets"
+            ),
             "docs": "/docs",
         },
         "build_root": str(BUILD_ROOT),
@@ -149,3 +180,31 @@ def package(req: PackageRequest) -> Response:
 @app.exception_handler(PackagingError)
 async def packaging_error_handler(_request: Any, exc: PackagingError) -> JSONResponse:
     return JSONResponse(status_code=exc.http_status, content=exc.to_dict())
+
+
+# ---------------------------------------------------------------------------
+# Read-only symbol verification (index vs actual ELF providers, byte budget)
+# ---------------------------------------------------------------------------
+
+
+@app.post("/api/v1/verify-symbol", tags=["verify"])
+@app.post("/verify-symbol", tags=["verify"])
+def verify_symbol_post(req: VerifySymbolRequest) -> dict[str, Any]:
+    """Verify one symbol in a normal GNU ``.a`` under ``BUILD_ROOT``.
+
+    The response is a diagnostic report (HTTP 200) even when the archive is
+    corrupt or the read budget is exhausted: it carries the index entries for
+    the symbol, the members whose ELF tables actually provide it, byte-precise
+    error locations, total bytes read and the ranges/members not examined.
+
+    Request-level problems (path outside ``BUILD_ROOT``, missing archive, bad
+    magic, thin archive, invalid parameters) use the standard 4xx error envelope.
+    """
+    return verify.verify_symbol(BUILD_ROOT, req.archive, req.symbol, req.max_bytes)
+
+
+@app.get("/api/v1/verify-symbol", tags=["verify"])
+@app.get("/verify-symbol", tags=["verify"])
+def verify_symbol_get(archive: str, symbol: str, max_bytes: int) -> dict[str, Any]:
+    """GET variant of :func:`verify_symbol_post` for curl/browser examples."""
+    return verify.verify_symbol(BUILD_ROOT, archive, symbol, max_bytes)

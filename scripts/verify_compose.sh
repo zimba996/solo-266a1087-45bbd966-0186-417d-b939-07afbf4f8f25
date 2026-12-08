@@ -24,5 +24,8 @@ done
 echo "==> running sample verification in the verifier container"
 docker compose --profile verify run --rm verifier
 
+echo "==> running symbol-verification API demo in the symbol-demo container"
+docker compose --profile verify run --rm symbol-demo
+
 echo "==> api logs (last 40 lines)"
 docker compose logs --tail=40 api

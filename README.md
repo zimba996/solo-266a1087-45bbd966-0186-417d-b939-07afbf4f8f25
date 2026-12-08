@@ -1,4 +1,4 @@
-# FW 薄库打包服务（GNU ar Thin → 普通 `.a`）
+# FW 薄库打包服务（GNU ar Thin → 普通 `.a`）＋ 静态库符号核验 API
 
 固件联调离开 CI 构建目录后重跑已通过链接时，GNU ar **薄库**（thin archive，魔数
 `!<thin>\n`）里只保存成员头和外部对象路径，真正的 `.o` 仍留在构建机上。本服务用
@@ -14,8 +14,29 @@ FastAPI 提供一个打包接口：
   输出与原链接**逐字节一致**；
 - 遇到**坏魔数、成员记录截断、链接所需对象缺失**等情况，返回带**出错偏移或路径**的
   结构化错误，本次不产出库；服务无状态，随后的正常请求照常成功；
-- 用 **Docker Compose** 启动，镜像内带完整 GNU 工具链（gcc / ar / nm / readelf / ld），
-  并附带**间接引用、同名对象、截断薄库**等可一键复跑的样例与端到端校验脚本。
+- 用 **Docker Compose** 启动，镜像内带完整 GNU 工具链（gcc / ar / nm / readelf / ld /
+  objcopy），并附带**间接引用、同名对象、截断薄库**等可一键复跑的样例与端到端校验脚本。
+
+在打包服务之外，本仓库新增一个**只读符号核验 API**（`POST/GET /api/v1/verify-symbol`），
+回答固件 CI 的经典二选一问题——**“链接器在静态库里找不到符号，该重建索引还是重编
+对象？”**：
+
+- 入参为构建目录内的**普通 GNU `.a`**、待查符号与**读取字节上限**；纯 `os.pread`
+  随机读、不整库读入，**每一个从归档实际读入的字节都计数（重复读取也计入）**，
+  用 seek 跳过超大调试段；
+- 同时解析 **GNU 32 位大端符号索引（`/`）** 与库内 **x86-64 ELF64 `ET_REL`
+  （普通节编号）** 的 `.symtab/.strtab`，**分别**列出“索引指向的成员”和“真正为
+  外部链接提供该符号的成员”，所有成员按 **60 字节成员头偏移**唯一区分（同名
+  `util.o` 两条记录也不混淆）；
+- 索引指向非成员头、成员对象截断、ELF 符号表越过成员边界时，报告**出错字节位置**；
+  损坏或预算用尽时**保留已核实的差异**，并给出已读区间与**未查范围/未查成员**；
+  **未查全一律不判定符号在库中不存在**（`symbol_presence="unknown"`）；
+- 结论直接给出 CI 动作：`rebuild_index`（索引坏/旧/缺条目/偏移错位）、
+  `recompile_objects`（全量扫完仍无任何成员定义）或 `index_consistent`
+  （索引与对象一致，问题在链接行等库外因素）；
+- 附可一键复跑的 API 示例与 71 项 HTTP 断言演示：**4.2 MB、含 4 MiB 调试段的库
+  在 64 KiB 预算内查全，实际只读 5,883 字节（库大小的 0.14%）**，并演示索引错误、
+  越界索引、截断、符号表越界、预算耗尽与同名对象偏移区分。
 
 ---
 
@@ -28,24 +49,35 @@ FastAPI 提供一个打包接口：
 ├── requirements.txt               # 与本机实测一致的固定版本依赖闭包
 ├── .dockerignore / .gitignore
 ├── scripts/
-│   ├── verify_host.sh             # 本机起 uvicorn 并跑全套样例（本次实跑用它）
-│   └── verify_compose.sh          # docker compose 构建/启动 + 容器内跑验证器
+│   ├── verify_host.sh             # 本机起 uvicorn 并跑全套打包样例（77 项，本次实跑用它）
+│   ├── verify_symbol_host.sh      # 本机起 uvicorn 并跑符号核验演示（71 项断言）
+│   └── verify_compose.sh          # docker compose 构建/启动 + 容器内跑两套验证器
 ├── service/
 │   └── app/
 │       ├── main.py                # FastAPI 路由、请求模型、错误处理、/healthz
 │       ├── packager.py            # 路径 confinement、符号闭包、编排、manifest
 │       ├── arfmt.py               # GNU ar 薄/胖库解析器 + 普通 .a 写入器
-│       ├── elfread.py             # 纯 stdlib 的 ELF 重定位对象/符号表解析
+│       ├── elfread.py             # 纯 stdlib 的 ELF 重定位对象/符号表解析（打包用）
+│       ├── verify.py              # 【新】带字节预算的只读符号核验核心（计数读、索引 vs ELF 对拍）
+│       ├── verify_cli.py          # 【新】核验核心的命令行入口
 │       ├── errors.py              # 结构化错误类型与错误码
-│       └── cli.py                 # 同一核心的命令行入口
-├── service/tests/test_core.py     # 8 个 unittest（格式字节 + 真实 gcc/ar 集成 + 重符号去重）
+│       └── cli.py                 # 打包同一核心的命令行入口
+├── service/tests/test_core.py     # 8 个打包 unittest（格式字节 + 真实 gcc/ar 集成 + 重符号去重）
+├── service/tests/test_verify.py    # 【新】13 个核验 unittest（计数/重复读/预算、真实 gcc/ar/objcopy
+│                                   #      大调试段预算证明、索引坏点、截断、符号表越界、同名偏移）
 └── samples/
     ├── src/                       # 样例 C 源码（间接链、同名 util、负例入口）
-    ├── tools/make_negative_fixtures.py  # 字节级构造坏魔数/截断/非 ELF 负例
+    │   └── verify/               # 【新】符号核验演示用 C 源（大调试符号、同名 util、负例成员）
+    ├── tools/make_negative_fixtures.py      # 字节级构造坏魔数/截断/非 ELF 负例
+    ├── tools/make_verify_fixtures.py       # 【新】字节级构造索引坏点/越界/截断/符号表越界 + 偏移清单
     ├── make_samples.sh            # 编译 + ar 建薄库 + 原始链接 + 捕获期望输出
-    ├── verify_e2e.py              # 对活的 HTTP 服务跑 77 项端到端检查
+    ├── make_verify_demo.sh        # 【新】构建核验演示库（含 4 MiB .debug_demo_bulk）与全部负例
+    ├── verify_e2e.py              # 对活的 HTTP 打包服务跑 77 项端到端检查
+    ├── verify_symbol_demo.py       # 【新】对活的 HTTP 核验接口跑 71 项演示断言 + JSON 报告
+    ├── examples/verify_symbol_curl.sh  # 【新】核验 API 的可复制 curl 示例（9 组场景）
     ├── expected/                  # 原始链接的标准输出（fw/indirect/samename）
     ├── build/                     # 由脚本生成的构建树（gitignore，已在工作区生成）
+    │   └── verify_demo/           # 【新】核验演示库与负例（含 verify_fixtures_manifest.json）
     └── work/                      # 验证产物、报告、日志（gitignore）
 ```
 
@@ -61,7 +93,9 @@ curl -s http://localhost:8000/healthz | python3 -m json.tool
 
 # 在容器网络内运行全套样例：重建样例 -> 调 API -> 移走构建目录 -> 重链比对 -> 负例
 docker compose --profile verify run --rm verifier
-# 或者一条命令完成上面两步：
+# 符号核验 API 的 71 项演示（自建大调试库/索引错误/截断/预算负例并对活服务断言）
+docker compose --profile verify run --rm symbol-demo
+# 或者一条命令完成构建 + 打包全套 + 核验演示：
 bash scripts/verify_compose.sh
 ```
 
@@ -74,6 +108,9 @@ Compose 布局：
   `/samples`（验证器需要重建样例、重命名 `build/` 目录、写 `work/`），在容器内通过
   `http://api:8000` 访问服务，执行 `samples/verify_e2e.py`。它属于 `verify` profile，
   普通 `docker compose up` 不会启动它，避免与手工调用竞争同一份样例树。
+- `symbol-demo`：同一镜像、同一健康依赖与读写挂载，执行
+  `samples/verify_symbol_demo.py`（默认先跑 `make_verify_demo.sh` 自建
+  `build/verify_demo/`），覆盖核验 API 的全部演示场景；同样属于 `verify` profile。
 
 若要接入你自己的构建树：把构建目录挂载到容器内某路径，并设置
 `BUILD_ROOT=<该路径>`；请求中的 `entry` / `thin_archive` 用相对于该根的路径（或根内
@@ -98,9 +135,25 @@ python3 samples/verify_e2e.py --base-url http://127.0.0.1:8000
 
 # 一键脚本（自动启停 uvicorn）：
 bash scripts/verify_host.sh
+
+# 符号核验 API 的本机一键演示（自动建核验夹具、启停 uvicorn、跑 71 项断言）：
+bash scripts/verify_symbol_host.sh
+# 端口可用 VERIFY_PORT=8012 覆盖；脚本同样接受透传给 verify_symbol_demo.py 的参数，
+# 例如只跑断言、复用已建好的夹具：bash scripts/verify_symbol_host.sh --skip-build
 ```
 
-不经过 HTTP 也可以直接用同一核心：
+不经过 HTTP 也可以直接用同一核验核心（只读，不写任何文件）：
+
+```bash
+bash samples/make_verify_demo.sh     # 生成 samples/build/verify_demo/ 全套夹具
+PYTHONPATH=service python3 -m app.verify_cli \
+  --build-root samples/build \
+  --archive verify_demo/bigdebug.a \
+  --symbol vd_big_symbol \
+  --max-bytes 65536 --out samples/work/verify_big.json
+```
+
+打包核心的 CLI（与 HTTP `/api/v1/package` 同一实现）：
 
 ```bash
 PYTHONPATH=service python3 -m app.cli \
@@ -164,6 +217,126 @@ Manifest 关键字段：
 ### `POST /api/v1/analyze`（别名 `/analyze`）
 
 与 `/package` 同样的请求，但只返回上述 manifest JSON，不落库、不返回二进制。
+
+### `POST /api/v1/verify-symbol`（别名 `/verify-symbol`；另有同参 `GET`）
+
+只读核验一个符号在**普通 GNU 胖库**中的“索引说法”与“对象事实”是否一致，供 CI
+决定 `ranlib` 重建索引还是重编对象。请求体：
+
+```json
+{
+  "archive": "verify_demo/bigdebug.a",
+  "symbol": "vd_big_symbol",
+  "max_bytes": 65536
+}
+```
+
+- `archive`：普通 GNU ar（魔数 `!<arch>\n`）路径，相对 `BUILD_ROOT` 或其下绝对路径，
+  经与打包接口相同的 `Path.resolve()` confinement，越界返回
+  `path_outside_build_root`；薄库（`!<thin>\n`）不在本接口契约内，返回
+  `archive_format_error`（422）并提示先用打包服务产出胖库；
+- `symbol`：精确符号名（C 函数/变量名，不做 C++ name mangling 之外的模糊匹配）；
+- `max_bytes`：本次核验允许从归档文件**实际读入**的字节上限，正整数（≤ 10^12）。
+  读取走裸 `os.pread`（无缓冲预读、不整库 `read`），**同一段重复读取按次计数**；
+  一次读取会越过上限时停止扫描，已完成的核实全部保留。
+
+与打包接口不同，**归档内容损坏/预算用尽不是 HTTP 错误**：接口返回 `200` 和一份
+`fw-symbol-verify/1` 报告，异常全部落在 `issues[]`（带字节位置）并体现在
+`scan_complete=false` 与 `conclusion` 上。只有请求级问题（路径越界、文件不存在、
+参数非法、魔数错误/薄库）才走第 4 节的 4xx 错误信封。报告关键字段：
+
+```json
+{
+  "schema": "fw-symbol-verify/1",
+  "scan_complete": true,
+  "status": "complete",
+  "budget_exhausted": false,
+  "bytes_read": 5883, "bytes_read_limit": 65536,
+  "read_call_count": 21, "unique_bytes_read": 5883, "repeated_read_bytes": 0,
+  "archive": {"size_bytes": 4203722, "kind": "gnu-fat",
+              "index_format": "gnu-32-bit-big-endian",
+              "ordinary_member_count": 3,
+              "special_records": [{"header_offset": 8, "kind": "/"}]},
+  "index": {"present": true, "symbol_count": 7, "fully_parsed": true,
+            "query_entries": [{"entry_index": 1, "offset_word_archive_offset": 76,
+              "name_archive_offset": 97, "target_offset": 166,
+              "target_kind": "member_header",
+              "target_member_header_offset": 166, "target_name": "bigdebug.o"}]},
+  "index_pointed_members": [
+    {"target_offset": 166, "member_name": "bigdebug.o", "check_status": "checked",
+     "provides_symbol": true}],
+  "providers": [
+    {"header_offset": 166, "name": "bigdebug.o", "basename": "bigdebug.o",
+     "data_offset": 226, "member_size": 4197504,
+     "elf": {"elf_class": 2, "endian": "little", "e_type": 1, "e_machine": 62,
+             "section_count": 22},
+     "symbol": {"name": "vd_big_symbol", "bind": "GLOBAL", "type": "FUNC",
+                "st_shndx": 1, "section_number_kind": "ordinary_section",
+                "section_index": 1, "section_name": ".text",
+                "symbol_entry_archive_offset": 4195570}}],
+  "basename_groups": [{"basename": "util.o", "record_count": 2,
+      "records": [{"header_offset": 4197730, "name": "util.o"},
+                  {"header_offset": 4200726, "name": "util.o"}]}],
+  "differences": [],
+  "issues": [],
+  "coverage": {
+    "read_ranges": [[8, 68], [68, 170], [166, 226], "..."],
+    "not_read_ranges": ["...被 seek 跳过的调试段等..."],
+    "unexamined_ranges": [],
+    "unexamined_members": [],
+    "ordinary_member_count": 3, "members_fully_checked": 3},
+  "conclusion": {"symbol_presence": "present",
+                 "verdict": "index_consistent",
+                 "ci_action": "none_archive_index_and_objects_agree",
+                 "message": "...",
+                 "index_header_offsets": [166],
+                 "provider_header_offsets": [166]}
+}
+```
+
+字段语义与判读规则：
+
+- **两条成员清单分开给出**：`index.index.query_entries` /
+  `index_pointed_members` 是索引中名字等于待查符号的条目及其偏移落点（含
+  `offset_word_archive_offset` 偏移字位置、`name_archive_offset` 名字位置、
+  `target_kind`）；`providers` 是逐个解析成员 ELF `.symtab` 后，真正以
+  `STB_GLOBAL/STB_WEAK/STB_GNU_UNIQUE` 绑定且 `st_shndx != SHN_UNDEF`
+  （普通节号 `0 < st_shndx < e_shnum`，另认 `SHN_ABS/SHN_COMMON`）定义该符号的成员。
+  每条都带 `header_offset`（成员 60 字节头在归档中的绝对偏移）——GNU ar 胖库按
+  basename 存成员，两个 `util.o` 同名记录只靠该偏移区分；`basename_groups` 额外把
+  同名记录成组列出。
+- **出错字节位置**：索引偏移不落在任何已走查成员头上时，`issues[].location.offset`
+  就是被指向的坏字节位置（并在 `failure_reason` 区分 `bad end marker at target`、
+  `offset beyond archive end`、`fewer than 60 bytes at target` 等），同时保留
+  索引偏移字自身的位置；成员声明载荷越过文件尾给 `archive_member_data_truncated`
+  （`offset=EOF/切点`，带 `declared_end/available_payload_bytes`）；ELF 节表或
+  `.symtab/.strtab` 越过 ar 成员边界给 `elf_section_table_crosses_member_boundary`
+  / `elf_symtab_crosses_member_boundary` / `elf_strtab_crosses_member_boundary`，
+  `offset` 为成员边界的归档绝对坐标。
+- **预算/损坏的保留与未查范围**：`bytes_read` 是计数总账（含重复读），
+  `unique_bytes_read` 是已读区间并集长度，`repeated_read_bytes` 是重复部分；
+  `coverage.read_ranges` 是每次读区间（含重叠）合并结果，`not_read_ranges` 是
+  全文件补集（包括主动 seek 跳过的大调试段）；因损坏/预算停止而未核实的成员进
+  `coverage.unexamined_members`（带状态与记录跨度），其跨度合并为
+  `unexamined_ranges`。
+- **完整性闸门**：只有归档头全程走查完、`/` 索引完整解析、每个普通成员的 ELF
+  符号表都成功检查，`scan_complete` 才为 `true`。否则
+  `conclusion.symbol_presence="unknown"`、`verdict="inconclusive"`、
+  `ci_action="rerun_with_larger_budget_or_repair"`——**查全前不会断言符号不存在**。
+
+| 完整扫描后的情形 | `verdict` | `ci_action` | 含义 |
+|---|---|---|---|
+| 索引偏移集合 == 实际提供者偏移集合（非空） | `index_consistent` | `none_archive_index_and_objects_agree` | 本库索引与对象一致；链接仍缺符号时查链接行/路径/顺序/版本与可见性 |
+| 索引条目指向非成员头/越界/指向特殊记录 | `index_corrupt` | `rebuild_index` | 索引字节损坏，`ranlib`/`ar -s` 重建 |
+| 索引无该符号、ELF 却有提供者 | `index_stale_missing_entry` | `rebuild_index` | 对象更新后索引未刷新 |
+| 索引声称有、但被指成员 ELF 不定义 | `index_stale_symbol_absent_from_objects` | `rebuild_index` | 成员被替换/重编而索引陈旧；重建后仍缺再查源码 |
+| 索引偏移集合与提供者偏移集合不一致（如同名对象错位） | `index_stale_offset_mismatch` | `rebuild_index` | 归档布局变化、偏移失效 |
+| 索引与 ELF 全量均无该符号（或库根本无 `/` 索引且无提供者） | `symbol_not_provided_by_objects` | `recompile_objects` | 对象/源码不提供该符号，重建索引无用，应重编/核对源文件与编译开关 |
+| `scan_complete=false`（损坏或预算用尽） | `inconclusive` | `rerun_with_larger_budget_or_repair` | 报告保留已核实差异，按偏移修库或加大 `max_bytes` 后重跑 |
+
+CLI 同一核心：`PYTHONPATH=service python3 -m app.verify_cli --build-root …
+--archive … --symbol … --max-bytes … [--out report.json]`（报告产出始终退出 0；
+请求级错误输出错误信封并退出 2）。
 
 ### `GET /healthz`（别名 `/health`）
 
@@ -247,6 +420,36 @@ JSON，因此一次失败不会影响下一次请求（验证器在整批负例�
 `归档目录/<记录名>`（GNU 薄库规范编码）与 `BUILD_ROOT/<记录名>`（其他工具/手工构造
 的回退），绝对名直接使用；最终路径必须仍在 `BUILD_ROOT` 内。
 
+### 5.4 预算化符号核验（`service/app/verify.py`）
+
+- **计数读层**：`CountingReader` 持有原始 fd，全部读取走 `os.pread`（不经过
+  缓冲文件对象，避免 read-ahead 把未请求字节计入），每次返回的实际字节数累加进
+  `bytes_read` 并记录区间；同区间重读自然二次计数。读取前做硬上限检查
+  （`bytes_read + length > max_bytes` 即抛 `BudgetStop`，拒绝的读不计字节），
+  因而总账永不超过预算；EOF 短读按实际长度计数并由上层判为截断。
+- **两遍走查、按需读 ELF**：第一遍顺序读 8 字节魔数与每条 60 字节成员头（只走
+  头与 `/`、`//` 特殊载荷，普通成员数据用 `size + 奇数填充` 做偏移跳转、**不读
+  数据**），同时完整解析 GNU 32 位索引（大端 count/offset 数组/名字序列，对声明
+  数量与载荷长度不一致做容错并记 `index_table_truncated`）；第二遍按归档顺序对
+  每个普通成员只 seek 读取：64/52 字节 ELF 头 → 节头表（`e_shoff` 通常在对象末尾，
+  直接跳到那里，跨过数 MB `.debug_*`）→ `SHT_SYMTAB` 与其 `sh_link` 字符串表 →
+  （尽力）节名字符串表。每个 ELF 结构都先做**成员边界检查**
+  （`elf_offset + length <= ar size`），越界即给出成员边界的归档绝对偏移。
+- **普通节编号口径**：严格按 `e_shnum`/`e_shentsize` 遍历节头，符号 `st_shndx`
+  为 `0<x<e_shnum` 时解析为普通节（并附节名，如 `.text`）；`SHN_ABS`、
+  `SHN_COMMON` 视为已定义；`SHN_XINDEX`/`e_shnum==0` 扩展编号不在契约内，检测到
+  会记 `extended_*` 问题并把该成员标为不可完整核验，绝不臆造提供者。绑定接受
+  GLOBAL/WEAK/GNU_UNIQUE 的已定义符号作为“供外部链接”集。
+- **收集式报告**：内容异常只追加 `issues[]`/`differences[]` 并把相关成员置为
+  `error/truncated_record/not_elf/...`，不在中途抛异常；`BudgetStop` 上卷后停止
+  后续成员并把未到达成员标 `not_reached`。`scan_complete` 是“走查完整 + 索引完整
+  + 每个成员 `checked` + 无预算停止”的合取；诊断表（见第 4 节）只在完整时给出
+  present/absent 与重建动作，否则一律 `inconclusive/unknown`。
+- **同名区分**：所有成员与索引落点都以 `header_offset` 为主键；对索引中未走查的
+  坏目标还会直接在该偏移做一次 60 字节探针读（同样计费），以区分“非头/短头/坏
+  结束符/越界”，探针发现的有效但未走查头会挂为 `member_header_unwalked` 且不参与
+  完整判定。
+
 ## 6. 附带样例（`samples/`）
 
 `bash samples/make_samples.sh` 会用本机 `gcc/ar` 从零生成全部样例（脚本可重复执行，
@@ -269,6 +472,30 @@ HTTP 服务**执行：重建样例 → 三个场景的请求/清单/逐成员 SH
 `work/packed_fw.a` 分别以直接路径和 `-L... -lpacked` 两种方式重链并比对输出 →
 全部负例与 36 个切点 → 错误批后的恢复请求；最后把目录名改回。报告写
 `samples/work/e2e_report.json`。
+
+### 6.1 符号核验 API 演示（`make_verify_demo.sh` + `verify_symbol_demo.py`）
+
+`bash samples/make_verify_demo.sh` 用本机 `gcc -g`、`objcopy --add-section` 与
+`ar rc` 在 `samples/build/verify_demo/` 生成确定性夹具（偏移由
+`tools/make_verify_fixtures.py` 字节级修补并写入
+`verify_fixtures_manifest.json`，供断言核对）：
+
+| 夹具 | 构造 | 核验演示点（期望） |
+|---|---|---|
+| `bigdebug.a`（4,203,722 B） | `bigdebug.o` 内含真实 `-g` DWARF 与一个 **4 MiB 的 `.debug_demo_bulk` 段**；另含 `d1/util.o`、`d2/util.o`，GNU ar 胖库按 basename 存储 → 两条同名 `util.o`（头偏移 4197730 / 4200726），各定义 `vd_shared`（返回 1/2）与 `vd_d1_only`/`vd_d2_only`；`bigdebug.o` 定义 `vd_big_symbol`（头偏移 166） | `max_bytes=65536` 查全 `vd_big_symbol`：**`bytes_read=5883`（21 次读）**，`5883 ≤ 65536 < 4203722`，`index_consistent`、提供者为 ELF64/x86-64 `.text` 中的 GLOBAL FUNC；查 `vd_shared` 列出两个同名偏移；`vd_d1_only/vd_d2_only` 各只命中一个偏移 |
+| `index_bad.a` | 把 `idx_target_sym` 的 `/` 索引偏移字（归档偏移 72 处）从真实成员头 110 改写到名字 blob 内的 **88** | `index_target_not_member_header @offset=88`（含偏移字位置 72），`index_corrupt → rebuild_index`；ELF 侧仍保留真实提供者偏移 110；探针重读 60 字节计入 `repeated_read_bytes` |
+| `index_dangling.a` | 同一偏移字改写成 **6030**（文件仅 5774 B） | 同码 `@offset=6030`，`failure_reason=offset beyond archive end` |
+| `truncated.a`（3116 B） | `truncbase.a` 在第二个成员 `trunc_t1.o`（头偏移 2936）载荷内 **3116** 处切断 | `archive_member_data_truncated @offset=3116`；`scan_complete=false`、`unknown`；丢失符号的索引条目仍指向完好的头 2936 且该成员列为 `truncated_record`；同库查 `trunc_ok_sym` 仍保留前一成员偏移 108 的已核实提供者 |
+| `symtab_cross.a`（2898 B） | 把 `cross.o` 的 `.symtab`（节 17）`sh_size` 从 216 撑到 6184，使其末端越过成员边界 **2898** | `elf_symtab_crosses_member_boundary @offset=2898`（带 `section_index=17`），`inconclusive` |
+| `thin_demo.a` | `ar rcT` 薄库 | API 返回 422 `archive_format_error`（`location.kind="thin"`） |
+
+`python3 samples/verify_symbol_demo.py --base-url http://127.0.0.1:8000`（默认先
+重建夹具）对活服务执行 71 项断言（含 GET 变体、`max_bytes=0` 与路径越界 422、
+错误批后恢复），报告写 `samples/work/verify_symbol_report.json`。不写断言的纯
+curl 示例见 `samples/examples/verify_symbol_curl.sh`（9 组场景，日志可留存）。
+本机一键：`bash scripts/verify_symbol_host.sh`；Compose 一键：
+`docker compose --profile verify run --rm symbol-demo`（或
+`bash scripts/verify_compose.sh` 同时跑两套验证器）。
 
 ## 7. 完工前实跑结果（本环境真实执行）
 
@@ -310,42 +537,111 @@ Uvicorn 0.34.0（与 `requirements.txt`、`Dockerfile` 一致）。
 4. 证据文件：`samples/work_final_run.log`（77 项完整日志）、
    `samples/work/e2e_report.json`（结构化检查报告）、`samples/expected/*.out`
    （原始输出）、`samples/work/uvicorn.log`（服务访问日志）。
+5. **核验 API 单元测试**：`PYTHONPATH=service python3 -m unittest discover -s
+   service/tests` → **`Ran 21 tests ... OK`**（原 8 个打包测试 + 新增 13 个核验
+   测试）。新增覆盖：计数读与重复读取双倍计数、预算硬上限拒绝越界读、EOF 短读
+   按实计数；真实 gcc/ar 下同名 `util.o` 双偏移对拍、`objcopy` 加大调试段后
+   “预算 32 KiB < 库大小、实读远小于库”、索引越界坏点（offset=999999）报位置且
+   保留双提供者、切点截断报 `archive_member_data_truncated @cut` 且
+   `unknown`、`.symtab` 越界报边界偏移、256 字节预算耗尽、完整扫完无符号 →
+   `recompile_objects`、路径越界 `PathSafety`、薄库 `ArchiveFormat`、非法参数。
+6. **核验 API  HTTP 演示（本次真实执行）**：宿主系统 Python 3.11 无 pip/fastapi，
+   用 `pip wheel` 引导后把 `requirements.txt` 固定闭包装到 `/tmp/pylibs`，以
+   `PYTHONPATH=/tmp/pylibs:/workspace/service` 启动 uvicorn（应用代码仍取工作区
+   `service/app`，等价镜像内 site-packages + `/app/app` 布局）：
+   - `python3 samples/verify_symbol_demo.py --base-url http://127.0.0.1:8011
+     --skip-build` → **`VERIFY DEMO RESULT: ALL 70 CHECKS PASSED`**；
+   - `PYTHONPATH=/tmp/pylibs VERIFY_PORT=8012 bash scripts/verify_symbol_host.sh`
+     （脚本自建夹具、自启自停 uvicorn）→ **`VERIFY DEMO RESULT: ALL 71 CHECKS
+     PASSED`**，退出码 0，服务日志无 traceback；报告
+     `samples/work/verify_symbol_report.json`，curl 全场景日志
+     `samples/work/verify_symbol_curl.log` 与主机脚本日志
+     `samples/work/verify_symbol_host_run.log`。
+   - 关键实测数字（确定性夹具，多次重建偏移一致）：`bigdebug.a`
+     **4,203,722 B**（含 4,194,304 B 的 `.debug_demo_bulk`），`max_bytes=65,536`
+     查全 `vd_big_symbol` 时 **`bytes_read=5,883`、21 次 pread、unique=5,883、
+     repeated=0**；实读占库 **0.140%**，预算占库 **1.559%**；提供者头偏移 166、
+     ELF64 `e_machine=62`、符号 `GLOBAL FUNC`、`st_shndx=1`、节名 `.text`。
+     同名 `vd_shared` 命中偏移 **4197730 / 4200726**（两条 `util.o`）。
+     负例实测：`index_bad.a` 坏点 **@88**（偏移字 @72）、探针重读使
+     `repeated_read_bytes=60`；`index_dangling.a` **@6030**（文件 5774 B）；
+     `truncated.a` 切点 **@3116**；`symtab_cross.a` 边界 **@2898**（节 17）；
+     768 B 预算在大成员节头表读取处停止（`bytes_read=410`，停止偏移
+     4,196,322，`wanted=1408 remaining=358`）。
+   - 另用工作区既有打包产物 `samples/work/packed_fw.a`（含 `//` 长名
+     `../obj/d2/util.o` 等、我方写入器生成的索引）直连核验核心，`util_d2`、
+     `fw_run` 均 `scan_complete=true / index_consistent` 且索引偏移==提供者偏移。
+7. **打包链路回归**：修改 `main.py` 增加路由后，对同一 uvicorn 跑
+   `python3 samples/verify_e2e.py --base-url http://127.0.0.1:8011`
+   （会重建 `samples/build`）→ **`E2E RESULT: ALL 77 CHECKS PASSED`**，退出码 0
+   （日志 `samples/work/verify_e2e_regression.log`），证明新路由/新模块未影响
+   原打包契约。`docker-compose.yml` 经 PyYAML 解析，三个服务
+   `api/verifier/symbol-demo` 与全部 shell/python 脚本通过语法检查。
 
 ## 8. 未完成 / 限制（如实说明）
 
-- **本沙箱内没有 Docker / Podman / containerd 二进制，也没有 `/var/run/docker.sock`**，
-  因此无法在当前环境实际执行 `docker compose build/up` 与 `verify_compose.sh`。
-  已做的替代验证：`docker-compose.yml` 通过 YAML 解析与结构检查；Dockerfile 所用
-  基础镜像（debian:bookworm-slim）、gcc/binutils/Python 版本与本机实测环境一致；
-  `requirements.txt` 的固定闭包已在隔离 target 中全新安装并承载全套 76 项检查。
-  在带 Docker 的评定环境中执行 `bash scripts/verify_compose.sh` 即可得到容器内的
-  一手结果；若构建或运行有差异，需要根据该脚本输出的日志再修。
-- 未做**交叉编译固件**（ARM/RISC-V）对象的真实链接样例：ELF/符号解析器架构无关，
-  但附带样例与移动重链使用 x86_64 gcc；交叉场景需在镜像内加装对应 cross toolchain，
-  并用 `verify_e2e.py --cc <cross-gcc>`（链接时还需配套 sysroot/运行库）验证。
+- **本沙箱内没有 Docker / Podman / containerd 二进制，也没有 `/var/run/docker.sock`**
+  （`docker`/`docker-compose` 均不存在），因此无法在当前环境实际执行
+  `docker compose build/up`、`verify_compose.sh` 或新的 `symbol-demo` 容器服务。
+  已做的替代验证：`docker-compose.yml` 通过 PyYAML 结构解析（新增 `symbol-demo`
+  服务与 `verify` profile 无误）；全部新增 shell/python 通过 `bash -n`/
+  `py_compile`；Dockerfile 所用基础镜像与 gcc/binutils/Python 版本和本机实测环境
+  一致，且 `objcopy` 随 `binutils` 安装。新核验链路在主机上以“固定依赖装到
+  `/tmp/pylibs` + 工作区 `service/app`”的等价布局真实跑通：13 个新单测、71 项
+  HTTP 演示断言、原 77 项打包 e2e 回归全部通过。在带 Docker 的评定环境中执行
+  `bash scripts/verify_compose.sh`（现会依次跑 `verifier` 与 `symbol-demo`）即可
+  得到容器内一手结果；若构建/运行有差异，需按脚本输出日志再修。
+- **核验 API 的格式口径**：索引侧只实现并对拍 **GNU 32 位 `/` 符号索引**
+  （大端 count/偏移）；遇到 `/.SYM64/` 64 位索引会记 `sym64_index_not_supported`
+  警告并仍直接扫描 ELF 成员（实际提供者可核实，但索引对拍缺失）。ELF 侧覆盖
+  ELF32/64 与大小端的结构解析，但演示与契约重点是 **x86-64 ELF64 `ET_REL`
+  普通节编号**；`e_shnum==0`/`SHN_XINDEX` 扩展节编号与符号 `SHN_XINDEX`
+  （需 `SHT_SYMTAB_SHNDX`）会被显式标记为不可完整核验而非猜测。
+- **只接受普通（胖）GNU `.a`**：薄库成员字节在外部文件中，与“归档内读取字节
+  预算/跳过调试段”的模型不匹配，接口对薄库返回 422 并提示先走打包服务；不解析
+  BSD `__.SYMDEF` 索引、不支持归档内嵌归档/LLVM bitcode 成员的符号核验。
+- **预算语义是“读取字节硬上限”而非时间/内存上限**：报告 `bytes_read` 精确统计
+  经 `os.pread` 实际读入的字节（含重复），但解析时已读入的结构（如异常巨大的
+  `.symtab`）仍会占用内存；`max_bytes` 设得小于魔数+头时会得到
+  `incomplete/budget_exhausted` 报告而非报错。
+- 未做**交叉编译固件**（ARM/RISC-V）对象的真实核验样例：ELF 解析架构无关，
+  但附带演示使用 x86_64 gcc；交叉场景可用对应工具链建库后直接调同一 API。
 - 接口面向可信 CI/内网，**未加鉴权、限流与多租户隔离**；路径被单一 `BUILD_ROOT`
-  约束，容器内也以只读挂载 API 的样例目录。
+  约束，容器内也以只读挂载 API 的样例目录（演示器所在 `symbol-demo` 才读写挂载）。
 - 写入器目前只生成 GNU 32 位符号表（成员头偏移需 `< 2^32`）；超大归档会得到明确的
-  `archive_format_error` 而非静默错误（解析侧已能读取 `/SYM64/`）。样例规模远小于
+  `archive_format_error` 而非静默错误（解析侧已能识别 `/SYM64/`）。样例规模远小于
   该上限。
 - 闭包针对“一个入口对象 + 一个薄库”的经典静态归档语义；若原链接还包含本接口之外
   的归档、链接脚本、`--start-group/--end-group`、 whole-archive 或特殊链接选项，
   不在本次契约范围内（验证器用真实 `ld --trace` 对拍保证了样例图的一致性）。
 - `samples/build/`、`samples/work/`、`samples/expected/` 为生成物，已写入
-  `.gitignore`；工作区中保留了本次实跑产物以便检查，任何人都可用
-  `bash samples/make_samples.sh` 重建。
+  `.gitignore`；工作区中保留了本次实跑产物与报告以便检查，任何人都可用
+  `bash samples/make_samples.sh` 与 `bash samples/make_verify_demo.sh` 重建。
+  注意 `verify_e2e.py` 的重建步骤会 `rm -rf samples/build`（含
+  `verify_demo/`），之后重跑 `make_verify_demo.sh` 即可恢复核验夹具。
 
 ## 9. 一键复现清单
 
 ```bash
-# 方式 A：本机（已验证）
+# 方式 A：本机打包全套（已验证）
 bash scripts/verify_host.sh
 python3 -m unittest discover -s service/tests -v
 
-# 方式 B：Docker Compose（在有 Docker 的环境）
-bash scripts/verify_compose.sh
+# 方式 A2：本机符号核验演示（已验证，71 项断言；需 fastapi/uvicorn）
+bash scripts/verify_symbol_host.sh
+# 只看 curl 示例（先起服务并建夹具）：
+bash samples/make_verify_demo.sh
+BUILD_ROOT=$PWD/samples/build PYTHONPATH=service \
+  python3 -m uvicorn app.main:app --port 8000 &
+bash samples/examples/verify_symbol_curl.sh http://127.0.0.1:8000
 
-# 方式 C：手工单请求
+# 方式 B：Docker Compose（在有 Docker 的环境；会依次跑 77 项打包 e2e 与 71 项核验演示）
+bash scripts/verify_compose.sh
+# 或单独跑核验演示：
+docker compose up --build -d api
+docker compose --profile verify run --rm symbol-demo
+
+# 方式 C：手工单请求（打包）
 bash samples/make_samples.sh
 BUILD_ROOT=$PWD/samples/build PYTHONPATH=service \
   python3 -m uvicorn app.main:app --port 8000 &
@@ -355,4 +651,12 @@ curl -sS -X POST http://127.0.0.1:8000/api/v1/package \
   -D /tmp/headers.txt -o /tmp/packed.a
 grep -i x-pack /tmp/headers.txt
 gcc samples/build/main.o /tmp/packed.a -o /tmp/fw && /tmp/fw   # 期望 FW_DEMO result=3111
+
+# 方式 D：手工单请求（符号核验）
+bash samples/make_verify_demo.sh
+curl -sS -X POST http://127.0.0.1:8000/api/v1/verify-symbol \
+  -H 'Content-Type: application/json' \
+  -d '{"archive":"verify_demo/bigdebug.a","symbol":"vd_big_symbol","max_bytes":65536}' \
+  | python3 -m json.tool | sed -n '1,40p'
+# 期望：scan_complete=true、bytes_read=5883、conclusion.verdict=index_consistent
 ```
